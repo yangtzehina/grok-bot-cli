@@ -61990,7 +61990,27 @@ var __webpack_modules__ = {
         function grokBotActiveAccountKey(options = {}) {
             return activeAppAccount(options)?.key ?? null;
         }
-        function loadGrokBotAppCredentials({ home = (0, node_os__rspack_import_3.homedir)(), platform = process.platform, env = process.env, appData, expectedAccountKey, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
+        function grokBotDescriptorIsForInactiveAccount({ home = (0, node_os__rspack_import_3.homedir)(), platform = process.platform, env = process.env, appData } = {}) {
+            try {
+                const active = activeAppAccount({
+                    home,
+                    platform,
+                    env,
+                    appData
+                });
+                if (!active) return false;
+                const dir = grokBotAppDataPath(home, platform, sessionEnv({
+                    env,
+                    appData
+                }));
+                const keys = Object.keys(JSON.parse((0, node_fs__rspack_import_2.readFileSync)((0, node_path__rspack_import_4.join)(dir, "gateway-descriptor.json"), "utf8")).entries ?? {});
+                const { accounts } = JSON.parse(JSON.parse((0, node_fs__rspack_import_2.readFileSync)((0, node_path__rspack_import_4.join)(dir, "sand-secrets.json"), "utf8"))["cursor-accounts"]);
+                return keys.length > 0 && keys.every((key)=>key !== active.key && Object.hasOwn(accounts, key));
+            } catch  {
+                return false;
+            }
+        }
+        function loadGrokBotAppCredentials1({ home = (0, node_os__rspack_import_3.homedir)(), platform = process.platform, env = process.env, appData, expectedAccountKey, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
             const effectiveEnv = sessionEnv({
                 env,
                 appData
@@ -62084,9 +62104,10 @@ var __webpack_modules__ = {
         __webpack_require__.d(__webpack_exports__, {
             AO: ()=>grokBotAppVersion,
             B3: ()=>grokBotActiveAccountKey,
+            Bf: ()=>grokBotDescriptorIsForInactiveAccount,
             Z2: ()=>loadGrokBotGatewaySession,
             dQ: ()=>grokBotGatewayDescriptorPath,
-            gF: ()=>loadGrokBotAppCredentials
+            gF: ()=>loadGrokBotAppCredentials1
         });
     },
     "./src/core/claude-channel.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {
@@ -65571,7 +65592,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             assertGatewayActive(signal);
             const override = gatewayOverride();
             if (override) return override;
-            const fromApp = sessionFromApp(appSessionOptions);
+            const fromApp = (0, _app_session_js__rspack_import_2.Bf)(appSessionOptions) ? null : sessionFromApp(appSessionOptions);
             if (fromApp) {
                 let accountKey = null;
                 try {
@@ -65616,6 +65637,54 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 pending: null
             });
             return session;
+        }
+        function timestampMs(value) {
+            const ms = typeof value === "string" ? Date.parse(value) : NaN;
+            return Number.isFinite(ms) && ms > 0 ? ms : null;
+        }
+        async function readUsageStatus({ signal, appSessionOptions } = {}) {
+            const env = accessTokenFromEnv();
+            const credentials = env ? {
+                accessToken: env
+            } : loadGrokBotAppCredentials(appSessionOptions);
+            if (!credentials?.accessToken) throw new GatewayError("No Grok Bot account credentials available to read usage.");
+            const url = assertAllowedCredentialUrl(backendBase(), {
+                kind: "backend"
+            }) + "/aiserver.v1.DashboardService/GetSandUsageStatus";
+            const res = await fetch(url, {
+                method: "POST",
+                redirect: "error",
+                signal: gatewayDeadline(signal),
+                headers: {
+                    ...ensureSandboxHeaders(credentials.accessToken),
+                    ...credentials.teamId === undefined ? {} : {
+                        "x-cursor-team-id": credentials.teamId
+                    }
+                },
+                body: "{}"
+            });
+            const body = await readJson(res);
+            if (!res.ok) {
+                const detail = body.message || body.error || body.raw || res.statusText;
+                throw new GatewayError("GetSandUsageStatus failed: " + res.status + " " + redactSecrets(String(detail).slice(0, 300)), {
+                    status: res.status,
+                    method: "GetSandUsageStatus"
+                });
+            }
+            return usageStatusFrom(body);
+        }
+        function usageStatusFrom(body) {
+            const refuse = pick(body, "wouldRefuseSend", "would_refuse_send");
+            const rawPercent = pick(body, "usagePercent", "usage_percent");
+            const usagePercent = rawPercent === undefined || !Number.isFinite(Number(rawPercent)) ? null : Number(rawPercent);
+            const extra = pick(body, "additionalUsageLimit", "additional_usage_limit");
+            const spendsBeyondIncluded = Number(pick(body, "prepaidAvailableCents", "prepaid_available_cents") ?? 0) > 0 || pick(body, "prepaidBalanceUnknown", "prepaid_balance_unknown") === true || pick(body, "sendsPastLimit", "sends_past_limit") === true || pick(body, "additionalUsageLimitUnknown", "additional_usage_limit_unknown") === true || pick(body, "usesPooledEnterpriseAllowance", "uses_pooled_enterprise_allowance") === true || extra?.state !== undefined && extra.state !== "STATE_NONE";
+            const includedSpent = usagePercent !== null && usagePercent >= 100 && !spendsBeyondIncluded;
+            return {
+                canSend: refuse === true || includedSpent ? false : usagePercent === null ? null : true,
+                usagePercent,
+                nextResetMs: timestampMs(pick(body, "nextResetTimestampUtc", "next_reset_timestamp_utc"))
+            };
         }
         async function refreshGateway(session, state, failedGeneration, signal) {
             assertGatewayActive(signal);
@@ -66188,7 +66257,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 ...session.gatewayHeaders || {}
             };
         }
-        function ensureSandboxHeaders(accessToken) {
+        function ensureSandboxHeaders1(accessToken) {
             return {
                 "content-type": "application/json",
                 "connect-protocol-version": "1",
@@ -66201,7 +66270,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
         __webpack_require__.d(__webpack_exports__, {
             A1: ()=>requestHeaders,
             Ew: ()=>headersFromEnsureSandbox,
-            _6: ()=>ensureSandboxHeaders,
+            _6: ()=>ensureSandboxHeaders1,
             bQ: ()=>mergeGatewayHeaders,
             dk: ()=>normalizeHeaderMap,
             gx: ()=>headersFromEnv
@@ -66927,7 +66996,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             const h = String(hostname || "").toLowerCase();
             return isCursorApiHostname(h) || h.endsWith(".cursorvm.com");
         }
-        function assertAllowedCredentialUrl(rawUrl, opts = {}) {
+        function assertAllowedCredentialUrl1(rawUrl, opts = {}) {
             const kind = opts.kind || "gateway";
             const label = kind === "backend" ? "backend URL" : "gateway URL";
             let parsed;
@@ -66974,7 +67043,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             return String(rawUrl).replace(/\/$/, "");
         }
-        function redactSecrets(text) {
+        function redactSecrets1(text) {
             let s = String(text);
             s = s.replace(/(^|[\s,{;])((?:set-cookie|cookie)\s*[:=]\s*)([^\n;]+?)(?=\s+(?:set-cookie|cookie|authorization|proxy-authorization)\b|\s*$)/gi, "$1$2<redacted>");
             s = s.replace(/(^|[\s,{;])((?:authorization|proxy-authorization)\s*[:=]\s*)(\S+(?:\s+\S+)?)/gi, "$1$2<redacted>");
@@ -66984,8 +67053,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             return s;
         }
         __webpack_require__.d(__webpack_exports__, {
-            Re: ()=>assertAllowedCredentialUrl,
-            fp: ()=>redactSecrets
+            Re: ()=>assertAllowedCredentialUrl1,
+            fp: ()=>redactSecrets1
         });
     },
     "./src/core/user-machine-guidance.js" (__unused_rspack___webpack_module__, __webpack_exports__, __webpack_require__) {

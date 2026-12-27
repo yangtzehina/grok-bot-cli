@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { grokBotAppVersion, loadGrokBotAppCredentials } from "../src/core/app-session.js";
-import { connectGateway, createAgent, listAgents, sendPrompt } from "../src/core/gateway.js";
+import { connectGateway, createAgent, listAgents, readUsageStatus, sendPrompt, usageStatusFrom } from "../src/core/gateway.js";
 
 function encrypt(value) {
   const key = crypto.pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1");
@@ -321,4 +321,43 @@ test("Windows active credentials use DPAPI and AES-GCM without selecting another
     platform: "win32", appData: f.root, expectedAccountKey: "other",
     unprotectData: () => { throw new Error("must reject account before DPAPI"); },
   }), { code: "ACCOUNT_CHANGED" });
+});
+
+test("a descriptor saved for another signed-in account is skipped after a switch", async (t) => {
+  const f = fixture(t);
+  const descriptor = JSON.parse(readFileSync(f.descriptor, "utf8"));
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    urls.push(url);
+    return url.endsWith("/EnsureSandBox") ? fresh() : Response.json(roster);
+  });
+  writeFileSync(f.descriptor, JSON.stringify({ version: 4, entries: { other: descriptor.entries.only } }));
+  await listAgents(await connectGateway(f));
+  assert.deepEqual(urls.map((url) => new URL(url).port), ["1340", "1342"]);
+  urls.length = 0;
+  writeFileSync(f.descriptor, JSON.stringify({ version: 4, entries: { first: descriptor.entries.only } }));
+  await listAgents(await connectGateway(f));
+  assert.deepEqual(urls.map((url) => new URL(url).port), ["1341"]);
+});
+
+test("usage status reads the active account and never prompts", async (t) => {
+  const f = fixture(t);
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    urls.push(url);
+    assert.equal(options.headers.authorization, "Bearer fake-access");
+    return Response.json({ usagePercent: 40, wouldRefuseSend: false, nextResetTimestampUtc: "2026-12-30T08:00:00Z" });
+  });
+  assert.deepEqual(await readUsageStatus(f), { canSend: true, usagePercent: 40, nextResetMs: Date.parse("2026-12-30T08:00:00Z") });
+  assert.deepEqual(urls, ["http://127.0.0.1:1340/aiserver.v1.DashboardService/GetSandUsageStatus"]);
+});
+
+test("usage status treats a spent allowance with nothing behind it as exhausted", () => {
+  const spent = { usagePercent: 100, wouldRefuseSend: false, sendsPastLimit: false, prepaidAvailableCents: "0", additionalUsageLimit: { state: "STATE_NONE" } };
+  assert.equal(usageStatusFrom(spent).canSend, false);
+  assert.equal(usageStatusFrom({ ...spent, prepaidAvailableCents: "500" }).canSend, true);
+  assert.equal(usageStatusFrom({ ...spent, sendsPastLimit: true }).canSend, true);
+  assert.equal(usageStatusFrom({ ...spent, usagePercent: 3 }).canSend, true);
+  assert.equal(usageStatusFrom({ usagePercent: 3, wouldRefuseSend: true }).canSend, false);
+  assert.equal(usageStatusFrom({}).canSend, null);
 });

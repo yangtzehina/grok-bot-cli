@@ -11464,6 +11464,48 @@ var __webpack_modules__ = {
             resultSchema: resultSchema
         });
     },
+    "./src/cli/usage.tsx" (__unused_rspack_module, __webpack_exports__, __webpack_require__) {
+        __webpack_require__.r(__webpack_exports__);
+        var react_jsx_runtime__rspack_import_0 = __webpack_require__("./node_modules/react/jsx-runtime.react-server.js");
+        var _agent_bundle_runtime__rspack_import_3 = __webpack_require__("./node_modules/@agent-bundle/runtime/dist/506.js");
+        var zod__rspack_import_2 = __webpack_require__("./node_modules/zod/v4/classic/schemas.js");
+        var _core_gateway_js__rspack_import_1 = __webpack_require__("./src/core/gateway.js");
+        const config = {
+            description: 'Show whether the active Grok Bot account has usage left and when it resets.',
+            inputJsonSchema: {
+                additionalProperties: false,
+                properties: {},
+                type: 'object'
+            }
+        };
+        const inputSchema = zod__rspack_import_2.Ikc({}).strict();
+        const resultSchema = zod__rspack_import_2.Ikc({
+            canSend: zod__rspack_import_2.zMY().nullable(),
+            nextResetMs: zod__rspack_import_2.aig().nullable(),
+            usagePercent: zod__rspack_import_2.aig().nullable()
+        }).strict();
+        async function usage() {
+            const value = await (0, _core_gateway_js__rspack_import_1.i5)();
+            const text = [
+                `can send: ${value.canSend === null ? 'unknown' : value.canSend ? 'yes' : 'no'}`,
+                `used: ${value.usagePercent === null ? 'unknown' : `${value.usagePercent}%`}`,
+                `resets: ${value.nextResetMs === null ? 'unknown' : new Date(value.nextResetMs).toISOString()}`
+            ].join('\n');
+            return (0, react_jsx_runtime__rspack_import_0.jsx)(_agent_bundle_runtime__rspack_import_3.g.Result, {
+                value: value,
+                children: (0, react_jsx_runtime__rspack_import_0.jsx)(_agent_bundle_runtime__rspack_import_3.g.Text, {
+                    children: text
+                })
+            });
+        }
+        __webpack_require__.d(__webpack_exports__, {
+            "default": ()=>usage
+        }, {
+            config: config,
+            inputSchema: inputSchema,
+            resultSchema: resultSchema
+        });
+    },
     "./src/core/chatgpt-desktop/app-server-fallback.ts" (__unused_rspack_module, __webpack_exports__, __webpack_require__) {
         var _codex_bridge_js__rspack_import_0 = __webpack_require__("./src/core/codex-bridge.js");
         var _errors_js__rspack_import_1 = __webpack_require__("./src/core/chatgpt-desktop/errors.ts");
@@ -26069,6 +26111,26 @@ var __webpack_modules__ = {
         function grokBotActiveAccountKey(options = {}) {
             return activeAppAccount(options)?.key ?? null;
         }
+        function grokBotDescriptorIsForInactiveAccount({ home = (0, node_os__rspack_import_3.homedir)(), platform = process.platform, env = process.env, appData } = {}) {
+            try {
+                const active = activeAppAccount({
+                    home,
+                    platform,
+                    env,
+                    appData
+                });
+                if (!active) return false;
+                const dir = grokBotAppDataPath(home, platform, sessionEnv({
+                    env,
+                    appData
+                }));
+                const keys = Object.keys(JSON.parse((0, node_fs__rspack_import_2.readFileSync)((0, node_path__rspack_import_4.join)(dir, "gateway-descriptor.json"), "utf8")).entries ?? {});
+                const { accounts } = JSON.parse(JSON.parse((0, node_fs__rspack_import_2.readFileSync)((0, node_path__rspack_import_4.join)(dir, "sand-secrets.json"), "utf8"))["cursor-accounts"]);
+                return keys.length > 0 && keys.every((key)=>key !== active.key && Object.hasOwn(accounts, key));
+            } catch  {
+                return false;
+            }
+        }
         function loadGrokBotAppCredentials({ home = (0, node_os__rspack_import_3.homedir)(), platform = process.platform, env = process.env, appData, expectedAccountKey, getKeychainPassword = readKeychainPassword, unprotectData = unprotectWithDpapi } = {}) {
             const effectiveEnv = sessionEnv({
                 env,
@@ -26163,6 +26225,7 @@ var __webpack_modules__ = {
         __webpack_require__.d(__webpack_exports__, {
             AO: ()=>grokBotAppVersion,
             B3: ()=>grokBotActiveAccountKey,
+            Bf: ()=>grokBotDescriptorIsForInactiveAccount,
             Z2: ()=>loadGrokBotGatewaySession,
             ZN: ()=>hasGrokBotGatewaySession,
             _T: ()=>hasGrokBotAppCredentials,
@@ -29744,7 +29807,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             assertGatewayActive(signal);
             const override = gatewayOverride();
             if (override) return override;
-            const fromApp = sessionFromApp(appSessionOptions);
+            const fromApp = (0, _app_session_js__rspack_import_2.Bf)(appSessionOptions) ? null : sessionFromApp(appSessionOptions);
             if (fromApp) {
                 let accountKey = null;
                 try {
@@ -29789,6 +29852,54 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 pending: null
             });
             return session;
+        }
+        function timestampMs(value) {
+            const ms = typeof value === "string" ? Date.parse(value) : NaN;
+            return Number.isFinite(ms) && ms > 0 ? ms : null;
+        }
+        async function readUsageStatus({ signal, appSessionOptions } = {}) {
+            const env = accessTokenFromEnv();
+            const credentials = env ? {
+                accessToken: env
+            } : (0, _app_session_js__rspack_import_2.gF)(appSessionOptions);
+            if (!credentials?.accessToken) throw new GatewayError("No Grok Bot account credentials available to read usage.");
+            const url = (0, _url_policy_js__rspack_import_4.Re)(backendBase(), {
+                kind: "backend"
+            }) + "/aiserver.v1.DashboardService/GetSandUsageStatus";
+            const res = await fetch(url, {
+                method: "POST",
+                redirect: "error",
+                signal: gatewayDeadline(signal),
+                headers: {
+                    ...(0, _headers_js__rspack_import_1._6)(credentials.accessToken),
+                    ...credentials.teamId === undefined ? {} : {
+                        "x-cursor-team-id": credentials.teamId
+                    }
+                },
+                body: "{}"
+            });
+            const body = await readJson(res);
+            if (!res.ok) {
+                const detail = body.message || body.error || body.raw || res.statusText;
+                throw new GatewayError("GetSandUsageStatus failed: " + res.status + " " + (0, _url_policy_js__rspack_import_4.fp)(String(detail).slice(0, 300)), {
+                    status: res.status,
+                    method: "GetSandUsageStatus"
+                });
+            }
+            return usageStatusFrom(body);
+        }
+        function usageStatusFrom(body) {
+            const refuse = pick(body, "wouldRefuseSend", "would_refuse_send");
+            const rawPercent = pick(body, "usagePercent", "usage_percent");
+            const usagePercent = rawPercent === undefined || !Number.isFinite(Number(rawPercent)) ? null : Number(rawPercent);
+            const extra = pick(body, "additionalUsageLimit", "additional_usage_limit");
+            const spendsBeyondIncluded = Number(pick(body, "prepaidAvailableCents", "prepaid_available_cents") ?? 0) > 0 || pick(body, "prepaidBalanceUnknown", "prepaid_balance_unknown") === true || pick(body, "sendsPastLimit", "sends_past_limit") === true || pick(body, "additionalUsageLimitUnknown", "additional_usage_limit_unknown") === true || pick(body, "usesPooledEnterpriseAllowance", "uses_pooled_enterprise_allowance") === true || extra?.state !== undefined && extra.state !== "STATE_NONE";
+            const includedSpent = usagePercent !== null && usagePercent >= 100 && !spendsBeyondIncluded;
+            return {
+                canSend: refuse === true || includedSpent ? false : usagePercent === null ? null : true,
+                usagePercent,
+                nextResetMs: timestampMs(pick(body, "nextResetTimestampUtc", "next_reset_timestamp_utc"))
+            };
         }
         async function refreshGateway(session, state, failedGeneration, signal) {
             assertGatewayActive(signal);
@@ -30255,6 +30366,7 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             bA: ()=>getTranscriptTail,
             bG: ()=>listSkills,
             fG: ()=>getThread,
+            i5: ()=>readUsageStatus,
             nF: ()=>hasGatewayAuth,
             qE: ()=>resolveRef,
             uX: ()=>removeSkill,
@@ -31376,9 +31488,9 @@ function __webpack_require__(moduleId) {
 var __webpack_exports__ = {};
 var node_worker_threads__rspack_import_0 = __webpack_require__("node:worker_threads");
 var react__rspack_import_1 = __webpack_require__("./node_modules/react/react.react-server.js");
-var _agent_bundle_runtime_flight_server__rspack_import_48 = __webpack_require__("./node_modules/@agent-bundle/runtime/dist/flight/server.js");
-var _agent_bundle_runtime__rspack_import_46 = __webpack_require__("./node_modules/@agent-bundle/runtime/dist/49.js");
-var _agent_bundle_runtime__rspack_import_47 = __webpack_require__("./node_modules/@agent-bundle/runtime/dist/736.js");
+var _agent_bundle_runtime_flight_server__rspack_import_49 = __webpack_require__("./node_modules/@agent-bundle/runtime/dist/flight/server.js");
+var _agent_bundle_runtime__rspack_import_47 = __webpack_require__("./node_modules/@agent-bundle/runtime/dist/49.js");
+var _agent_bundle_runtime__rspack_import_48 = __webpack_require__("./node_modules/@agent-bundle/runtime/dist/736.js");
 var node_url__rspack_import_2 = __webpack_require__("node:url");
 var _src_cli_approvals_list_tsx__rspack_import_3 = __webpack_require__("./src/cli/approvals/list.tsx");
 var _src_cli_approvals_respond_tsx__rspack_import_4 = __webpack_require__("./src/cli/approvals/respond.tsx");
@@ -31423,6 +31535,7 @@ var _src_cli_skills_add_tsx__rspack_import_42 = __webpack_require__("./src/cli/s
 var _src_cli_skills_list_tsx__rspack_import_43 = __webpack_require__("./src/cli/skills/list.tsx");
 var _src_cli_skills_remove_tsx__rspack_import_44 = __webpack_require__("./src/cli/skills/remove.tsx");
 var _src_cli_thread_tsx__rspack_import_45 = __webpack_require__("./src/cli/thread.tsx");
+var _src_cli_usage_tsx__rspack_import_46 = __webpack_require__("./src/cli/usage.tsx");
 const route0 = Object.assign({}, Reflect.get(_src_cli_approvals_list_tsx__rspack_import_3, 'default'), _src_cli_approvals_list_tsx__rspack_import_3);
 const route1 = Object.assign({}, Reflect.get(_src_cli_approvals_respond_tsx__rspack_import_4, 'default'), _src_cli_approvals_respond_tsx__rspack_import_4);
 const route2 = Object.assign({}, Reflect.get(_src_cli_bots_create_tsx__rspack_import_5, 'default'), _src_cli_bots_create_tsx__rspack_import_5);
@@ -31466,7 +31579,8 @@ const route39 = Object.assign({}, Reflect.get(_src_cli_skills_add_tsx__rspack_im
 const route40 = Object.assign({}, Reflect.get(_src_cli_skills_list_tsx__rspack_import_43, 'default'), _src_cli_skills_list_tsx__rspack_import_43);
 const route41 = Object.assign({}, Reflect.get(_src_cli_skills_remove_tsx__rspack_import_44, 'default'), _src_cli_skills_remove_tsx__rspack_import_44);
 const route42 = Object.assign({}, Reflect.get(_src_cli_thread_tsx__rspack_import_45, 'default'), _src_cli_thread_tsx__rspack_import_45);
-const pluginRoot = (0, _agent_bundle_runtime__rspack_import_46.E7)({
+const route43 = Object.assign({}, Reflect.get(_src_cli_usage_tsx__rspack_import_46, 'default'), _src_cli_usage_tsx__rspack_import_46);
+const pluginRoot = (0, _agent_bundle_runtime__rspack_import_47.E7)({
     fallback: (0, node_url__rspack_import_2.fileURLToPath)(new URL('..', import.meta.url)),
     stateAnchor: 'user-data'
 });
@@ -31739,6 +31853,12 @@ const routes = Object.freeze({
         kind: "cli",
         name: "thread",
         module: route42
+    }),
+    "cli:usage": Object.freeze({
+        id: "cli:usage",
+        kind: "cli",
+        name: "usage",
+        module: route43
     })
 });
 const requests = new Map();
@@ -31773,18 +31893,18 @@ const render = async (message)=>{
     };
     try {
         const cwd = process.cwd();
-        await (0, _agent_bundle_runtime__rspack_import_47.iC)({
+        await (0, _agent_bundle_runtime__rspack_import_48.iC)({
             capabilities: {
-                command: (0, _agent_bundle_runtime__rspack_import_47.hU)(),
-                filesystem: (0, _agent_bundle_runtime__rspack_import_47.hU)(),
-                network: (0, _agent_bundle_runtime__rspack_import_47.hU)(),
-                projectRoot: (0, _agent_bundle_runtime__rspack_import_47.qC)({
+                command: (0, _agent_bundle_runtime__rspack_import_48.hU)(),
+                filesystem: (0, _agent_bundle_runtime__rspack_import_48.hU)(),
+                network: (0, _agent_bundle_runtime__rspack_import_48.hU)(),
+                projectRoot: (0, _agent_bundle_runtime__rspack_import_48.qC)({
                     root: cwd
                 }, 'derived')
             },
-            host: (0, _agent_bundle_runtime__rspack_import_47.hU)('unsupported-surface'),
+            host: (0, _agent_bundle_runtime__rspack_import_48.hU)('unsupported-surface'),
             invocation: message.request,
-            lineage: (0, _agent_bundle_runtime__rspack_import_47.hU)('unsupported-surface'),
+            lineage: (0, _agent_bundle_runtime__rspack_import_48.hU)('unsupported-surface'),
             plugin: pluginRoot.identity,
             progress: {
                 report: async (update)=>{
@@ -31797,8 +31917,8 @@ const render = async (message)=>{
             },
             process: processHit,
             signal: controller.signal,
-            terminal: message.terminal === undefined ? (0, _agent_bundle_runtime__rspack_import_47.hU)('not-provided') : (0, _agent_bundle_runtime__rspack_import_47.qC)(message.terminal, 'native'),
-            workspace: (0, _agent_bundle_runtime__rspack_import_47.qC)({
+            terminal: message.terminal === undefined ? (0, _agent_bundle_runtime__rspack_import_48.hU)('not-provided') : (0, _agent_bundle_runtime__rspack_import_48.qC)(message.terminal, 'native'),
+            workspace: (0, _agent_bundle_runtime__rspack_import_48.qC)({
                 root: cwd
             }, 'derived')
         }, async ()=>{
@@ -31807,7 +31927,7 @@ const render = async (message)=>{
                 type: 'observed-render-start'
             });
             const renderStartedAt = performance.now();
-            const flight = (0, _agent_bundle_runtime_flight_server__rspack_import_48.y)(composeLayouts(observedRoute, {
+            const flight = (0, _agent_bundle_runtime_flight_server__rspack_import_49.y)(composeLayouts(observedRoute, {
                 ...message.props,
                 signal: controller.signal
             }, controller.signal), {

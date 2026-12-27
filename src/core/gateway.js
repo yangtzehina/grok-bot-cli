@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ensureSandboxHeaders, headersFromEnsureSandbox, headersFromEnv, mergeGatewayHeaders, normalizeHeaderMap, requestHeaders } from "./headers.js";
-import { grokBotActiveAccountKey, hasGrokBotAppCredentials, hasGrokBotGatewaySession, loadGrokBotAppCredentials, loadGrokBotGatewaySession } from "./app-session.js";
+import { grokBotActiveAccountKey, grokBotDescriptorIsForInactiveAccount, hasGrokBotAppCredentials, hasGrokBotGatewaySession, loadGrokBotAppCredentials, loadGrokBotGatewaySession } from "./app-session.js";
 import { AVATAR_COLORS, AVATAR_SHAPES, MAX_GROUP_MEMBERS } from "./store.js";
 import { assertAllowedCredentialUrl, redactSecrets } from "./url-policy.js";
 import { grokApproval, grokApprovalResponseSchema } from "./grok-approvals.js";
@@ -160,7 +160,8 @@ export async function connectGateway({ signal, appSessionOptions } = {}) {
   assertGatewayActive(signal);
   const override = gatewayOverride();
   if (override) return override;
-  const fromApp = sessionFromApp(appSessionOptions);
+  // After an account switch the app can leave the previous account's descriptor on disk.
+  const fromApp = grokBotDescriptorIsForInactiveAccount(appSessionOptions) ? null : sessionFromApp(appSessionOptions);
   if (fromApp) {
     // Malformed account metadata disables reconnect, not the cached session.
     let accountKey = null;
@@ -185,6 +186,55 @@ export async function connectGateway({ signal, appSessionOptions } = {}) {
   const session = await ensureSandbox(token, { signal });
   reconnectStates.set(session, { accessToken: token, generation: 0, pending: null });
   return session;
+}
+
+function timestampMs(value) {
+  const ms = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/** Read-only usage status of the active account. It never sends a prompt. */
+export async function readUsageStatus({ signal, appSessionOptions } = {}) {
+  const env = accessTokenFromEnv();
+  const credentials = env ? { accessToken: env } : loadGrokBotAppCredentials(appSessionOptions);
+  if (!credentials?.accessToken) throw new GatewayError("No Grok Bot account credentials available to read usage.");
+  const url = assertAllowedCredentialUrl(backendBase(), { kind: "backend" }) + "/aiserver.v1.DashboardService/GetSandUsageStatus";
+  const res = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    signal: gatewayDeadline(signal),
+    headers: { ...ensureSandboxHeaders(credentials.accessToken), ...(credentials.teamId === undefined ? {} : { "x-cursor-team-id": credentials.teamId }) },
+    body: "{}",
+  });
+  const body = await readJson(res);
+  if (!res.ok) {
+    const detail = body.message || body.error || body.raw || res.statusText;
+    throw new GatewayError("GetSandUsageStatus failed: " + res.status + " " + redactSecrets(String(detail).slice(0, 300)), { status: res.status, method: "GetSandUsageStatus" });
+  }
+  return usageStatusFrom(body);
+}
+
+/**
+ * wouldRefuseSend alone is not enough: an account at 100% with nothing left to
+ * spend still reports false, its prompts are accepted, and no bot turn runs.
+ */
+export function usageStatusFrom(body) {
+  const refuse = pick(body, "wouldRefuseSend", "would_refuse_send");
+  const rawPercent = pick(body, "usagePercent", "usage_percent");
+  const usagePercent = rawPercent === undefined || !Number.isFinite(Number(rawPercent)) ? null : Number(rawPercent);
+  const extra = pick(body, "additionalUsageLimit", "additional_usage_limit");
+  const spendsBeyondIncluded = Number(pick(body, "prepaidAvailableCents", "prepaid_available_cents") ?? 0) > 0 ||
+    pick(body, "prepaidBalanceUnknown", "prepaid_balance_unknown") === true ||
+    pick(body, "sendsPastLimit", "sends_past_limit") === true ||
+    pick(body, "additionalUsageLimitUnknown", "additional_usage_limit_unknown") === true ||
+    pick(body, "usesPooledEnterpriseAllowance", "uses_pooled_enterprise_allowance") === true ||
+    (extra?.state !== undefined && extra.state !== "STATE_NONE");
+  const includedSpent = usagePercent !== null && usagePercent >= 100 && !spendsBeyondIncluded;
+  return {
+    canSend: refuse === true || includedSpent ? false : usagePercent === null ? null : true,
+    usagePercent,
+    nextResetMs: timestampMs(pick(body, "nextResetTimestampUtc", "next_reset_timestamp_utc")),
+  };
 }
 
 async function refreshGateway(session, state, failedGeneration, signal) {

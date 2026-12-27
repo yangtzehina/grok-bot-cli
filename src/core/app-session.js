@@ -259,6 +259,20 @@ export function grokBotActiveAccountKey(options = {}) {
   return activeAppAccount(options)?.key ?? null;
 }
 
+/** Entries are keyed by account. True only when every saved entry names another signed-in account. */
+export function grokBotDescriptorIsForInactiveAccount({ home = homedir(), platform = process.platform, env = process.env, appData } = {}) {
+  try {
+    const active = activeAppAccount({ home, platform, env, appData });
+    if (!active) return false;
+    const dir = grokBotAppDataPath(home, platform, sessionEnv({ env, appData }));
+    const keys = Object.keys(JSON.parse(readFileSync(join(dir, "gateway-descriptor.json"), "utf8")).entries ?? {});
+    const { accounts } = JSON.parse(JSON.parse(readFileSync(join(dir, "sand-secrets.json"), "utf8"))["cursor-accounts"]);
+    return keys.length > 0 && keys.every((key) => key !== active.key && Object.hasOwn(accounts, key));
+  } catch {
+    return false; // Unreadable metadata keeps the existing descriptor behavior.
+  }
+}
+
 export function loadGrokBotAppCredentials({
   home = homedir(), platform = process.platform, env = process.env, appData,
   expectedAccountKey,

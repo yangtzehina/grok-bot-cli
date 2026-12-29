@@ -549,8 +549,20 @@ export async function sendPrompt(session, ref, prompt, extra = {}) {
   };
   if (extra.replyToId) body.replyToId = extra.replyToId;
   let data;
+  let viaServer = false;
   try {
-    data = await gatewayCall(session, "sendPrompt", body, { signal: extra.signal });
+    try {
+      data = await gatewayCall(session, "sendPrompt", body, { signal: extra.signal });
+    } catch (boxErr) {
+      // HTTP 409 "This Bot runs on the server": the box gateway definitively refused (not delivered).
+      // Server-hosted bots take messages only through the backend SendGrokBotUserMessage RPC,
+      // sent once with the same clientNonce and the active Grok Bot account. Box bots keep the old path.
+      if (!isServerBotRefusal(boxErr)) throw boxErr;
+      const creds = backendCredentials(session, extra.appSessionOptions);
+      if (!creds) throw boxErr;
+      viaServer = true;
+      data = await sendServerUserMessage(creds, { agentId: rec.id, prompt, clientNonce: body.clientNonce, replyToId: extra.replyToId }, { signal: extra.signal });
+    }
   } catch (err) {
     // Delivery states: the server answered no (rejected) vs the request may have landed (unknown).
     // Never retry an unknown delivery blindly; read the thread first.
@@ -567,7 +579,7 @@ export async function sendPrompt(session, ref, prompt, extra = {}) {
   // Current Grok Bot gateways answer `{ accepted: true }` without a messageId. A bare flag is not a
   // receipt, so look for our clientNonce in the transcript tail and use that entry's id instead.
   if (!messageId && data && typeof data === "object" && data.accepted === true) {
-    messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal);
+    messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal, viaServer ? [0, 500, 1000, 2000] : [0]);
   }
   // Only a confirmed receipt counts as accepted; anything else is unknown, never a silent accept.
   // ponytail: full send/execution correlation envelope stays in #37.
@@ -575,15 +587,103 @@ export async function sendPrompt(session, ref, prompt, extra = {}) {
 }
 
 // Best effort: any failure leaves the send `unknown` rather than throwing after the prompt left.
-async function transcriptEntryIdForNonce(session, agentId, clientNonce, signal) {
+async function transcriptEntryIdForNonce(session, agentId, clientNonce, signal, delaysMs = [0]) {
+  for (const delay of delaysMs) {
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      const data = await gatewayCall(session, "getAgentTranscriptTail", { id: agentId, limit: 20 }, { signal });
+      const entries = data && Array.isArray(data.entries) ? data.entries : [];
+      const hit = entries.find((e) => e && typeof e.id === "string" && e.id &&
+        (e.clientNonce === clientNonce || e.id === clientNonce || e.metadata?.clientNonce === clientNonce));
+      if (hit) return hit.id;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isServerBotRefusal(error) {
+  return error instanceof GatewayError && error.status === 409 && /runs on the server/i.test(error.message);
+}
+
+// Same signed-in account as the gateway session; never logged or returned.
+function backendCredentials(session, appSessionOptions) {
+  const state = reconnectStates.get(session);
+  const env = accessTokenFromEnv();
+  if (env) return { accessToken: env };
+  if (state?.accessToken) return { accessToken: state.accessToken, teamId: state.teamId };
   try {
-    const data = await gatewayCall(session, "getAgentTranscriptTail", { id: agentId, limit: 20 }, { signal });
-    const entries = data && Array.isArray(data.entries) ? data.entries : [];
-    const hit = entries.find((e) => e && e.clientNonce === clientNonce && typeof e.id === "string" && e.id);
-    return hit ? hit.id : null;
+    const options = { ...(appSessionOptions ?? state?.appSessionOptions), ...(state?.accountKey ? { expectedAccountKey: state.accountKey } : {}) };
+    const creds = loadGrokBotAppCredentials(options);
+    return creds?.accessToken ? creds : null;
   } catch {
     return null;
   }
+}
+
+const USER_MESSAGE_DELIVERY = { 1: "ACCEPTED_BOX", 2: "ACCEPTED_TEMPORAL", 3: "DUPLICATE", 4: "REFUSED" };
+
+function userMessageDelivery(raw) {
+  if (raw == null) return "UNSPECIFIED";
+  const key = String(raw).trim().toUpperCase().replace(/^GROK_BOT_USER_MESSAGE_DELIVERY_/, "");
+  return USER_MESSAGE_DELIVERY[key] ?? (Object.values(USER_MESSAGE_DELIVERY).includes(key) ? key : "UNSPECIFIED");
+}
+
+async function sendServerUserMessage(credentials, { agentId, prompt, clientNonce, replyToId }, { signal } = {}) {
+  const method = "SendGrokBotUserMessage";
+  const url = assertAllowedCredentialUrl(backendBase(), { kind: "backend" }) + "/aiserver.v1.GrokBotService/" + method;
+  const payload = {
+    agentId,
+    messageId: clientNonce,
+    text: prompt,
+    sentAtMs: String(Date.now()),
+    source: 1, // GrokBotClientSurface.DESKTOP
+    initiator: 1, // GrokBotUserMessageInitiator.USER
+    sendSource: 1, // GrokBotSendSource.CHAT
+    ...(replyToId ? { replyToId } : {}),
+  };
+  let timeZone;
+  try { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { /* optional */ }
+  const headers = {
+    ...ensureSandboxHeaders(credentials.accessToken),
+    "x-cursor-client-os": process.platform,
+    "x-cursor-client-source": "sand-desktop",
+    "x-request-id": randomUUID(),
+    ...(credentials.teamId === undefined ? {} : { "x-cursor-team-id": String(credentials.teamId) }),
+    ...(timeZone ? { "x-cursor-timezone": timeZone } : {}),
+  };
+  let res, body;
+  try {
+    // No abort mid-flight: once the request leaves, the outcome is unknown, not "not sent".
+    res = await fetch(url, { method: "POST", redirect: "error", signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS), headers, body: JSON.stringify(payload) });
+    body = await readJson(res);
+  } catch (error) {
+    const err = new GatewayError(method + " failed: " + redactSecrets(String(error?.message || error).slice(0, 300)), { method });
+    err.delivery = "unknown";
+    throw err;
+  }
+  if (!res.ok) {
+    const detail = body.message || body.error || body.raw || res.statusText;
+    const err = new GatewayError(method + " failed: " + res.status + " " + redactSecrets(String(detail).slice(0, 300)), { status: res.status, method });
+    err.delivery = res.status < 500 ? "rejected" : "unknown";
+    throw err;
+  }
+  const delivery = userMessageDelivery(body.delivery);
+  if (delivery === "REFUSED") {
+    const refusal = body.refusal && typeof body.refusal === "object" ? body.refusal : {};
+    const detail = pick(refusal, "message") || pick(refusal, "failureCode", "failure_code") || "refused";
+    const err = new GatewayError(method + " refused: " + redactSecrets(String(detail).slice(0, 300)), { method });
+    err.delivery = "rejected";
+    throw err;
+  }
+  const accepted = delivery === "ACCEPTED_BOX" || delivery === "ACCEPTED_TEMPORAL" || delivery === "DUPLICATE" || body.dispatched === true;
+  return {
+    ...(accepted ? { accepted: true } : {}),
+    route: "server",
+    delivery,
+    ...(body.dispatched !== undefined ? { dispatched: Boolean(body.dispatched) } : {}),
+  };
 }
 
 export async function getTranscriptTail(session, ref, limit = 40) {

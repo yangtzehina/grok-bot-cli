@@ -66034,10 +66034,26 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             };
             if (extra.replyToId) body.replyToId = extra.replyToId;
             let data;
+            let viaServer = false;
             try {
-                data = await gatewayCall(session, "sendPrompt", body, {
-                    signal: extra.signal
-                });
+                try {
+                    data = await gatewayCall(session, "sendPrompt", body, {
+                        signal: extra.signal
+                    });
+                } catch (boxErr) {
+                    if (!isServerBotRefusal(boxErr)) throw boxErr;
+                    const creds = backendCredentials(session, extra.appSessionOptions);
+                    if (!creds) throw boxErr;
+                    viaServer = true;
+                    data = await sendServerUserMessage(creds, {
+                        agentId: rec.id,
+                        prompt,
+                        clientNonce: body.clientNonce,
+                        replyToId: extra.replyToId
+                    }, {
+                        signal: extra.signal
+                    });
+                }
             } catch (err) {
                 const delivery = err?.delivery ?? (err instanceof GatewayError && err.status != null && err.status < 500 ? "rejected" : "unknown");
                 const error = delivery === "unknown" && err instanceof Error && !/delivery unknown/.test(err.message) ? Object.assign(new Error(err.message, {
@@ -66052,7 +66068,14 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
             }
             let messageId = data && typeof data === "object" && typeof data.messageId === "string" ? data.messageId : null;
             if (!messageId && data && typeof data === "object" && data.accepted === true) {
-                messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal);
+                messageId = await transcriptEntryIdForNonce(session, rec.id, body.clientNonce, extra.signal, viaServer ? [
+                    0,
+                    500,
+                    1000,
+                    2000
+                ] : [
+                    0
+                ]);
             }
             return {
                 target: rec,
@@ -66063,20 +66086,144 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
                 } : {}
             };
         }
-        async function transcriptEntryIdForNonce(session, agentId, clientNonce, signal) {
+        async function transcriptEntryIdForNonce(session, agentId, clientNonce, signal, delaysMs = [
+            0
+        ]) {
+            for (const delay of delaysMs){
+                if (delay > 0) await new Promise((resolve)=>setTimeout(resolve, delay));
+                try {
+                    const data = await gatewayCall(session, "getAgentTranscriptTail", {
+                        id: agentId,
+                        limit: 20
+                    }, {
+                        signal
+                    });
+                    const entries = data && Array.isArray(data.entries) ? data.entries : [];
+                    const hit = entries.find((e)=>e && typeof e.id === "string" && e.id && (e.clientNonce === clientNonce || e.id === clientNonce || e.metadata?.clientNonce === clientNonce));
+                    if (hit) return hit.id;
+                } catch  {
+                    return null;
+                }
+            }
+            return null;
+        }
+        function isServerBotRefusal(error) {
+            return error instanceof GatewayError && error.status === 409 && /runs on the server/i.test(error.message);
+        }
+        function backendCredentials(session, appSessionOptions) {
+            const state = reconnectStates.get(session);
+            const env = accessTokenFromEnv();
+            if (env) return {
+                accessToken: env
+            };
+            if (state?.accessToken) return {
+                accessToken: state.accessToken,
+                teamId: state.teamId
+            };
             try {
-                const data = await gatewayCall(session, "getAgentTranscriptTail", {
-                    id: agentId,
-                    limit: 20
-                }, {
-                    signal
-                });
-                const entries = data && Array.isArray(data.entries) ? data.entries : [];
-                const hit = entries.find((e)=>e && e.clientNonce === clientNonce && typeof e.id === "string" && e.id);
-                return hit ? hit.id : null;
+                const options = {
+                    ...appSessionOptions ?? state?.appSessionOptions,
+                    ...state?.accountKey ? {
+                        expectedAccountKey: state.accountKey
+                    } : {}
+                };
+                const creds = (0, _app_session_js__rspack_import_2.gF)(options);
+                return creds?.accessToken ? creds : null;
             } catch  {
                 return null;
             }
+        }
+        const USER_MESSAGE_DELIVERY = {
+            1: "ACCEPTED_BOX",
+            2: "ACCEPTED_TEMPORAL",
+            3: "DUPLICATE",
+            4: "REFUSED"
+        };
+        function userMessageDelivery(raw) {
+            if (raw == null) return "UNSPECIFIED";
+            const key = String(raw).trim().toUpperCase().replace(/^GROK_BOT_USER_MESSAGE_DELIVERY_/, "");
+            return USER_MESSAGE_DELIVERY[key] ?? (Object.values(USER_MESSAGE_DELIVERY).includes(key) ? key : "UNSPECIFIED");
+        }
+        async function sendServerUserMessage(credentials, { agentId, prompt, clientNonce, replyToId }, { signal } = {}) {
+            const method = "SendGrokBotUserMessage";
+            const url = (0, _url_policy_js__rspack_import_4.Re)(backendBase(), {
+                kind: "backend"
+            }) + "/aiserver.v1.GrokBotService/" + method;
+            const payload = {
+                agentId,
+                messageId: clientNonce,
+                text: prompt,
+                sentAtMs: String(Date.now()),
+                source: 1,
+                initiator: 1,
+                sendSource: 1,
+                ...replyToId ? {
+                    replyToId
+                } : {}
+            };
+            let timeZone;
+            try {
+                timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            } catch  {}
+            const headers = {
+                ...(0, _headers_js__rspack_import_1._6)(credentials.accessToken),
+                "x-cursor-client-os": process.platform,
+                "x-cursor-client-source": "sand-desktop",
+                "x-request-id": (0, node_crypto__rspack_import_0.randomUUID)(),
+                ...credentials.teamId === undefined ? {} : {
+                    "x-cursor-team-id": String(credentials.teamId)
+                },
+                ...timeZone ? {
+                    "x-cursor-timezone": timeZone
+                } : {}
+            };
+            let res, body;
+            try {
+                res = await fetch(url, {
+                    method: "POST",
+                    redirect: "error",
+                    signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
+                    headers,
+                    body: JSON.stringify(payload)
+                });
+                body = await readJson(res);
+            } catch (error) {
+                const err = new GatewayError(method + " failed: " + (0, _url_policy_js__rspack_import_4.fp)(String(error?.message || error).slice(0, 300)), {
+                    method
+                });
+                err.delivery = "unknown";
+                throw err;
+            }
+            if (!res.ok) {
+                const detail = body.message || body.error || body.raw || res.statusText;
+                const err = new GatewayError(method + " failed: " + res.status + " " + (0, _url_policy_js__rspack_import_4.fp)(String(detail).slice(0, 300)), {
+                    status: res.status,
+                    method
+                });
+                err.delivery = res.status < 500 ? "rejected" : "unknown";
+                throw err;
+            }
+            const delivery = userMessageDelivery(body.delivery);
+            if (delivery === "REFUSED") {
+                const refusal = body.refusal && typeof body.refusal === "object" ? body.refusal : {};
+                const detail = pick(refusal, "message") || pick(refusal, "failureCode", "failure_code") || "refused";
+                const err = new GatewayError(method + " refused: " + (0, _url_policy_js__rspack_import_4.fp)(String(detail).slice(0, 300)), {
+                    method
+                });
+                err.delivery = "rejected";
+                throw err;
+            }
+            const accepted = delivery === "ACCEPTED_BOX" || delivery === "ACCEPTED_TEMPORAL" || delivery === "DUPLICATE" || body.dispatched === true;
+            return {
+                ...accepted ? {
+                    accepted: true
+                } : {},
+                route: "server",
+                delivery,
+                ...body.dispatched !== undefined ? {
+                    dispatched: Boolean(body.dispatched)
+                } : {}
+            };
         }
         async function getTranscriptTail(session, ref, limit = 40) {
             const rec = await resolveRef(session, ref);
